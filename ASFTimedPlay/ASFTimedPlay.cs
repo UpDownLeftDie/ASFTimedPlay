@@ -9,6 +9,7 @@ using ArchiSteamFarm.Helpers.Json;
 using ArchiSteamFarm.Plugins.Interfaces;
 using ArchiSteamFarm.Steam;
 using ArchiSteamFarm.Storage;
+using ArchiSteamFarm.Web.GitHub.Data;
 using JetBrains.Annotations;
 using SteamKit2;
 using static ASFTimedPlay.Utils;
@@ -25,12 +26,13 @@ internal sealed class ASFTimedPlay
 		IBotCommand,
 		IBot,
 		IBotConnection {
+	private const int MinimumSupportedAsfMajor = 7;
+
 	public string Name => nameof(ASFTimedPlay);
 	public string RepositoryName => "UpDownLeftDie/ASFTimedPlay";
 	public Version Version =>
 		typeof(ASFTimedPlay).Assembly.GetName().Version
 		?? throw new InvalidOperationException(nameof(Version));
-	public static string UpdateChannel => "stable";
 
 	internal static ASFTimedPlay? Instance { get; set; }
 	internal readonly Dictionary<Bot, Timer> ActiveTimers = [];
@@ -563,6 +565,54 @@ internal sealed class ASFTimedPlay
 				_ = ConfigLock.Release();
 			}
 		}
+	}
+
+	/// <summary>
+	/// Refuse auto-update on unsupported ASF majors (this build targets ASF 7+).
+	/// Returning null cancels the update for that ASF version; see
+	/// https://github.com/JustArchiNET/ArchiSteamFarm/wiki/Plugins-development#igithubpluginupdates
+	/// </summary>
+	public Task<ReleaseAsset?> GetTargetReleaseAsset(
+		Version asfVersion,
+		string asfVariant,
+		Version newPluginVersion,
+		IReadOnlyCollection<ReleaseAsset> releaseAssets,
+		CancellationToken cancellationToken = default
+	) {
+		ArgumentNullException.ThrowIfNull(asfVersion);
+		ArgumentException.ThrowIfNullOrEmpty(asfVariant);
+		ArgumentNullException.ThrowIfNull(newPluginVersion);
+
+		if ((releaseAssets == null) || (releaseAssets.Count == 0)) {
+			throw new ArgumentNullException(nameof(releaseAssets));
+		}
+
+		if (asfVersion.Major < MinimumSupportedAsfMajor) {
+			LogGenericInfo(
+				$"Skipping plugin update to {newPluginVersion}: ASF {asfVersion} is below minimum supported major {MinimumSupportedAsfMajor}"
+			);
+
+			return Task.FromResult<ReleaseAsset?>(null);
+		}
+
+		// Same preference order as ASF's default IGitHubPluginUpdates matcher for {Name}-V{Major}*.zip
+		string[] candidates = [
+			$"{Name}-V{asfVersion.Major}-{asfVersion.Minor}-{asfVersion.Build}-{asfVersion.Revision}.zip",
+			$"{Name}-V{asfVersion.Major}-{asfVersion.Minor}-{asfVersion.Build}.zip",
+			$"{Name}-V{asfVersion.Major}-{asfVersion.Minor}.zip",
+			$"{Name}-V{asfVersion.Major}.zip",
+			$"{Name}.zip",
+		];
+
+		foreach (string candidate in candidates) {
+			ReleaseAsset? match = releaseAssets.FirstOrDefault(asset => asset.Name.Equals(candidate, StringComparison.OrdinalIgnoreCase));
+			if (match != null) {
+				return Task.FromResult<ReleaseAsset?>(match);
+			}
+		}
+
+		ReleaseAsset[] zips = [.. releaseAssets.Where(static asset => asset.Name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))];
+		return Task.FromResult<ReleaseAsset?>(zips.Length == 1 ? zips[0] : null);
 	}
 
 	public async Task OnLoaded(CancellationToken cancellationToken = default) {
