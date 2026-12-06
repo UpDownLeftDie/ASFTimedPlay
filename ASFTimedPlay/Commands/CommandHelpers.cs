@@ -39,7 +39,7 @@ internal static class CommandHelpers {
 				entry.GameMinutes.Clear();
 				madeChanges = true;
 
-								// Dispose timer for this bot
+				// Dispose timer for this bot
 				if (Instance != null && Instance.ActiveTimers.TryGetValue(bot, out Timer? timer)) {
 					await timer.DisposeAsync().ConfigureAwait(false);
 					_ = Instance.ActiveTimers.Remove(bot);
@@ -62,25 +62,23 @@ internal static class CommandHelpers {
 				entry.LastUpdate = DateTime.UtcNow;
 				await SaveConfig().ConfigureAwait(false);
 
-				// Stop any currently playing games
-				_ = await bot.Actions.Play([]).ConfigureAwait(false);
-				LogGenericDebug("Stopped playing games in Steam");
-
-				// If we have idle games to resume and the bot isn't busy
-				if (idleGamesToResume.Count > 0 && bot.IsConnectedAndLoggedOn) {
-					LogGenericDebug($"Resuming idle games {string.Join(",", idleGamesToResume)}");
-					if (!BotIdleModules.TryGetValue(bot, out IdleModule? module)) {
-						module = new IdleModule(bot);
-						BotIdleModules[bot] = module;
-					}
-					module.SetIdleGames(idleGamesToResume);
+				if (entry.GameMinutes.Count > 0) {
+					// Idle-only stop while timed play remains — reclaim the timed-play session
+					await ScheduleGames(bot, entry).ConfigureAwait(false);
+				} else {
+					// Same path as natural completion: idle if configured, otherwise Actions.Resume()
+					await ReturnToNormalOrIdleAsync(
+						bot,
+						idleGamesToResume.Count > 0 ? idleGamesToResume : null
+					).ConfigureAwait(false);
 				}
 			}
 
 			string message = (stopIdleGame, stopTimedPlayGames) switch {
 				(true, true) => "Stopped all games and idling",
 				(true, false) => "Stopped idling games",
-				(false, true) => "Stopped timed play and resumed idling",
+				(false, true) when idleGamesToResume.Count > 0 => "Stopped timed play and resumed idling",
+				(false, true) => "Stopped timed play",
 				_ => "No changes made"
 			};
 

@@ -3,7 +3,7 @@
     <Import Project="ArchiSteamFarm/Directory.Build.props" />
     <PropertyGroup>
         <PluginName>ASFTimedPlay</PluginName>
-        <Version>4.0.0.1</Version>
+        <Version>4.0.0.2</Version>
     </PropertyGroup>
     <PropertyGroup>
         <ApplicationIcon />

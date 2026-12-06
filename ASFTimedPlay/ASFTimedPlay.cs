@@ -186,13 +186,7 @@ internal sealed class ASFTimedPlay
 				.ToList();
 
 			if (gamesToPlay.Count == 0) {
-				if (entry.IdleGameIds.Count > 0) {
-					if (!BotIdleModules.TryGetValue(bot, out IdleModule? module)) {
-						module = new IdleModule(bot);
-						BotIdleModules[bot] = module;
-					}
-					module.SetIdleGames(entry.IdleGameIds);
-				}
+				await ReturnToNormalOrIdleAsync(bot, entry.IdleGameIds).ConfigureAwait(false);
 				return;
 			}
 
@@ -435,10 +429,7 @@ internal sealed class ASFTimedPlay
 					}
 					_ = instance.GameStartTimes.Remove(bot);
 					_ = instance.GameDurationMinutes.Remove(bot);
-					(bool success, string message) = await bot.Actions.Play([]).ConfigureAwait(false);
-					LogGenericDebug($"Stopped games: {success}. {message}");
 				} finally {
-					// Ensure state is cleared even if Play throws
 					_ = instance.TotalPausedDuration.Remove(bot);
 					_ = instance.TimerPausedAt.Remove(bot);
 					_ = instance.ResumePlayIssued.Remove(bot);
@@ -450,22 +441,46 @@ internal sealed class ASFTimedPlay
 					return;
 				}
 
-				if (currentEntry.IdleGameIds.Count > 0) {
-					if (!BotIdleModules.TryGetValue(bot, out IdleModule? module)) {
-						module = new IdleModule(bot);
-						BotIdleModules[bot] = module;
-					}
-					module.SetIdleGames(currentEntry.IdleGameIds);
-					LogGenericInfo($"No more games to play, starting to idle {string.Join(",", currentEntry.IdleGameIds)}");
-				} else {
-					// Resume normal ASF operation now that games are stopped
-					(bool resumeSuccess, string resumeMsg) = bot.Actions.Resume();
-					LogGenericInfo($"Timed play finished for {bot.BotName}: {resumeMsg}");
-				}
+				// Same path as !tp stop: idle if configured, otherwise Actions.Resume() so ASF leaves paused
+				await ReturnToNormalOrIdleAsync(bot, currentEntry.IdleGameIds).ConfigureAwait(false);
 			}
 		} finally {
 			_ = ConfigLock.Release();
 		}
+	}
+
+	/// <summary>
+	/// Shared exit from plugin-controlled Play(): stop the current session, then either resume
+	/// configured idle games or call Actions.Resume() so CardsFarmer leaves the paused state
+	/// that Actions.Play() always sets. Used by timer completion, cleanup, and stop commands.
+	/// </summary>
+	internal static async Task ReturnToNormalOrIdleAsync(Bot bot, IReadOnlyCollection<uint>? idleGameIds = null) {
+		ArgumentNullException.ThrowIfNull(bot);
+
+		(bool stopSuccess, string stopMsg) = await bot.Actions.Play([]).ConfigureAwait(false);
+		LogGenericDebug($"Stopped playing for {bot.BotName}: {stopSuccess}. {stopMsg}");
+
+		HashSet<uint> idleIds;
+		if (idleGameIds != null) {
+			idleIds = [.. idleGameIds];
+		} else if (Config?.TimedPlayGames.TryGetValue(bot.BotName, out TimedPlayEntry? entry) == true) {
+			idleIds = [.. entry.IdleGameIds];
+		} else {
+			idleIds = [];
+		}
+
+		if (idleIds.Count > 0 && bot.IsConnectedAndLoggedOn) {
+			if (!BotIdleModules.TryGetValue(bot, out IdleModule? module)) {
+				module = new IdleModule(bot);
+				BotIdleModules[bot] = module;
+			}
+			module.SetIdleGames(idleIds);
+			LogGenericInfo($"No more timed play for {bot.BotName}, starting to idle {string.Join(",", idleIds)}");
+			return;
+		}
+
+		(bool resumeSuccess, string resumeMsg) = bot.Actions.Resume();
+		LogGenericInfo($"Timed play finished for {bot.BotName}: {resumeMsg}");
 	}
 
 	private static async Task CleanupTimerAndState(Bot bot) {
@@ -483,10 +498,7 @@ internal sealed class ASFTimedPlay
 		_ = instance.TotalPausedDuration.Remove(bot);
 		_ = instance.TimerPausedAt.Remove(bot);
 		_ = instance.ResumePlayIssued.Remove(bot);
-		(bool stopSuccess, string stopMsg) = await bot.Actions.Play([]).ConfigureAwait(false);
-		LogGenericDebug($"Stopped playing for {bot.BotName}: {stopSuccess}. {stopMsg}");
-		(bool resumeSuccess, string resumeMsg) = bot.Actions.Resume();
-		LogGenericInfo($"Timed play cleanup for {bot.BotName}: {resumeMsg}");
+		await ReturnToNormalOrIdleAsync(bot).ConfigureAwait(false);
 	}
 
 	internal static void ApplyWallClockCorrectionToEntry(TimedPlayEntry entry) {
@@ -538,22 +550,12 @@ internal sealed class ASFTimedPlay
 					// Update LastUpdate time
 					entry.LastUpdate = DateTime.UtcNow;
 
-					// Only remove entry if there are no remaining minutes AND no idle games
-					if (entry.GameMinutes.Count == 0) {
-						if (entry.IdleGameIds.Count > 0) {
-							// Start idling if specified
-							if (!BotIdleModules.TryGetValue(bot, out IdleModule? module)) {
-								module = new IdleModule(bot);
-								BotIdleModules[bot] = module;
-							}
-							module.SetIdleGames(entry.IdleGameIds);
-							LogGenericInfo($"All games completed, now idling {string.Join(",", entry.IdleGameIds)}");
-						} else {
-							LogGenericDebug(
-								$"No remaining games and no idle games, removing from TimedPlayGames"
-							);
-							_ = Config.TimedPlayGames.Remove(bot.BotName);
-						}
+					// Config only here — ReturnToNormalOrIdleAsync (timer completion / stop) owns Play/Resume
+					if (entry.GameMinutes.Count == 0 && entry.IdleGameIds.Count == 0) {
+						LogGenericDebug(
+							$"No remaining games and no idle games, removing from TimedPlayGames"
+						);
+						_ = Config.TimedPlayGames.Remove(bot.BotName);
 					}
 
 					// Always save config when we modify it
