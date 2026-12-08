@@ -1,5 +1,6 @@
 using System;
 using System.Globalization;
+using System.Linq;
 using System.Text.RegularExpressions;
 
 namespace ASFTimedPlay;
@@ -83,11 +84,11 @@ internal static partial class DurationParser {
 		totalMinutes = 0;
 		uint days = 0, hours = 0, minutes = 0;
 
-		foreach (Match m in UnitPattern().Matches(s)) {
-			if (m.Groups.Count != 3 || !uint.TryParse(m.Groups[1].Value, NumberStyles.None, CultureInfo.InvariantCulture, out uint val)) {
+		foreach (GroupCollection groups in UnitPattern().Matches(s).Select(static m => m.Groups)) {
+			if (groups.Count != 3 || !uint.TryParse(groups[1].Value, NumberStyles.None, CultureInfo.InvariantCulture, out uint val)) {
 				continue;
 			}
-			switch (m.Groups[2].Value.ToUpperInvariant()[0]) {
+			switch (groups[2].Value.ToUpperInvariant()[0]) {
 				case 'D': days += val; break;
 				case 'H': hours += val; break;
 				case 'M': minutes += val; break;

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Composition;
+using System.Diagnostics.CodeAnalysis;
 using System.IO;
 using System.Linq;
 using System.Threading;
@@ -17,11 +18,13 @@ using static ASFTimedPlay.Utils;
 namespace ASFTimedPlay;
 
 #pragma warning disable CA1812 // ASF uses this class during runtime
+#pragma warning disable S101 // Types should be named in PascalCase — ASF is the product acronym; name matches plugin/repo
 [Export(typeof(IPlugin))]
 [UsedImplicitly]
+[SuppressMessage("Major Code Smell", "S101:Types should be named in PascalCase", Justification = "ASF is the ArchiSteamFarm product acronym; class name matches the plugin/repo.")]
+// ReSharper disable once InconsistentNaming
 internal sealed class ASFTimedPlay
 	: IGitHubPluginUpdates,
-		IPlugin,
 		IAsyncDisposable,
 		IBotCommand,
 		IBot,
@@ -114,12 +117,9 @@ internal sealed class ASFTimedPlay
 
 		// Compare with existing file content
 		string newJson = Config.ToJsonText(true);
-		if (File.Exists(ConfigPath)) {
-			string existingJson = await File.ReadAllTextAsync(ConfigPath).ConfigureAwait(false);
-			if (existingJson == newJson) {
-				LogGenericDebug("Skipping save: No changes detected");
-				return;
-			}
+		if (File.Exists(ConfigPath) && await File.ReadAllTextAsync(ConfigPath).ConfigureAwait(false) == newJson) {
+			LogGenericDebug("Skipping save: No changes detected");
+			return;
 		}
 
 		bool lockTaken = false;
@@ -190,12 +190,14 @@ internal sealed class ASFTimedPlay
 				return;
 			}
 
-			// Initialize per-game wall-clock state
+			// Initialize per-game wall-clock state (fresh window from remaining minutes)
 			DateTime now = DateTime.UtcNow;
 			if (Instance != null) {
 				Instance.GameStartTimes[bot] = gamesToPlay.ToDictionary(id => id, _ => now);
 				Instance.GameDurationMinutes[bot] = gamesToPlay.ToDictionary(id => id, id => entry.GameMinutes[id]);
 				Instance.TotalPausedDuration[bot] = TimeSpan.Zero;
+				_ = Instance.TimerPausedAt.Remove(bot);
+				_ = Instance.ResumePlayIssued.Remove(bot);
 			}
 
 			// Single timer for all games: first tick in 1 minute, then every minute
@@ -245,6 +247,8 @@ internal sealed class ASFTimedPlay
 		}
 	}
 
+	private readonly record struct PlayState(bool CanPlay, bool FarmingConflict, bool IsPaused, bool ResumeIssued, bool IsPlayingOurSet);
+
 	private static async Task TimerCallback(Bot bot) {
 		if (Instance == null) {
 			return;
@@ -262,87 +266,147 @@ internal sealed class ASFTimedPlay
 		}
 
 		HashSet<uint> currentSet = [.. startTimes.Keys];
-		// TotalPausedDuration is updated in the pause branch and when we transition back to playing (below)
-		double pausedMinutes = Instance.TotalPausedDuration.TryGetValue(bot, out TimeSpan paused) ? paused.TotalMinutes : 0;
-
-		// Decide if we consider this bot "playing our set" (timer counts) vs paused. Each bot is independent.
-		// Per ASF: when an account is in use elsewhere, ASF shows it as offline (IsConnectedAndLoggedOn = false)
-		// and/or IsPlayingPossible = false (PlayingBlocked / LibraryLocked). Never count down in those states.
-		// CurrentGamesFarmingReadOnly is NOT populated by our Play() calls (only by ASF automatic farming).
-		// While active, empty farming + canPlay means we treat ourselves as playing.
-		// While paused, empty farming alone is NOT enough — after the user leaves Steam the bot can be
-		// free again with an empty farming list without actually playing our games. Require a reclaim
-		// Play() (ResumePlayIssued) before leaving the paused state.
-		bool isConnected = bot.IsConnectedAndLoggedOn;
-		bool isPlayingPossible = bot.IsPlayingPossible;
-		bool canPlay = isConnected && isPlayingPossible;
-		var currentFarming = bot.CardsFarmer.CurrentGamesFarmingReadOnly;
-		bool allOurGamesInFarming = currentSet.All(g => currentFarming.Any(c => c.AppID == g));
-		bool farmingConflict = currentFarming.Count > 0 && !allOurGamesInFarming;
-		bool isPaused = Instance.TimerPausedAt.ContainsKey(bot);
-		bool resumeIssued = Instance.ResumePlayIssued.Contains(bot);
-		bool isPlayingOurSet = canPlay && !farmingConflict && (!isPaused || resumeIssued);
-
-		if (!isPlayingOurSet) {
-			string currentFarmingIds = string.Join(",", currentFarming.Select(c => c.AppID));
-			string expectedIds = string.Join(",", currentSet);
-			LogGenericDebug(
-				$"TimerCallback {bot.BotName}: isPlayingOurSet=false. IsConnectedAndLoggedOn={isConnected}, IsPlayingPossible={isPlayingPossible}, farmingConflict={farmingConflict}, resumeIssued={resumeIssued}, expected games=[{expectedIds}], CurrentGamesFarmingReadOnly=[{currentFarmingIds}]");
-			if (Instance.TimerPausedAt.TryGetValue(bot, out DateTime pausedAt)) {
-				Instance.TotalPausedDuration[bot] += DateTime.UtcNow - pausedAt;
-				Instance.TimerPausedAt[bot] = DateTime.UtcNow;
-				// Do not call Play() every paused tick — that restarts Steam sessions and can flicker
-				// IsPlayingPossible, re-triggering first-pause +1 min compensation.
-			} else {
-				// First time pausing: we may have counted up to 1 minute while they were already on another machine. Add 1 min back to err on the side of caution.
-				Instance.TimerPausedAt[bot] = DateTime.UtcNow;
-				_ = Instance.ResumePlayIssued.Remove(bot);
-				LogGenericDebug($"Timer paused for bot {bot.BotName} at {DateTime.UtcNow}");
-				await ConfigLock.WaitAsync().ConfigureAwait(false);
-				try {
-					if (Config?.TimedPlayGames.TryGetValue(bot.BotName, out TimedPlayEntry? currentEntry) == true) {
-						foreach (uint gameId in currentSet) {
-							if (currentEntry.GameMinutes.TryGetValue(gameId, out uint remaining)) {
-								currentEntry.GameMinutes[gameId] = remaining + 1;
-							}
-							// Keep in-memory duration in sync so wall-clock remaining is correct when we resume
-							if (Instance.GameDurationMinutes.TryGetValue(bot, out Dictionary<uint, uint>? durs) && durs.TryGetValue(gameId, out uint dur)) {
-								durs[gameId] = dur + 1;
-							}
-						}
-						currentEntry.LastUpdate = DateTime.UtcNow;
-						await SaveConfig(lockAlreadyHeld: true).ConfigureAwait(false);
-						LogGenericDebug($"Added 1 minute to remaining for {bot.BotName} (pause compensation)");
-					}
-				} finally {
-					_ = ConfigLock.Release();
-				}
-			}
-
-			if (!canPlay) {
-				// Account offline or playing blocked (user on another machine) — wait quietly.
-				_ = Instance.ResumePlayIssued.Remove(bot);
-			} else if (!resumeIssued) {
-				// Account is free again (or ASF farming conflicted). Reclaim once; do not clear
-				// TimerPausedAt until the next tick observes canPlay without farming conflict.
-				(bool resumeSuccess, string resumeMsg) = await bot.Actions.Play(currentSet).ConfigureAwait(false);
-				LogGenericDebug($"TimerCallback {bot.BotName}: reclaim Play result: {resumeSuccess}. {resumeMsg}");
-				if (resumeSuccess) {
-					_ = Instance.ResumePlayIssued.Add(bot);
-				}
-			}
+		PlayState playState = EvaluatePlayState(bot, currentSet);
+		if (!playState.IsPlayingOurSet) {
+			await HandleNotPlayingOurSetAsync(bot, currentSet, playState).ConfigureAwait(false);
 			return;
 		}
 
-		// Bot is actually playing our set. If we were previously paused, close out the last paused segment and clear pause state.
-		if (Instance.TimerPausedAt.TryGetValue(bot, out DateTime resumedPausedAt)) {
-			Instance.TotalPausedDuration[bot] = Instance.TotalPausedDuration.TryGetValue(bot, out TimeSpan soFar) ? soFar + (DateTime.UtcNow - resumedPausedAt) : (DateTime.UtcNow - resumedPausedAt);
-			_ = Instance.TimerPausedAt.Remove(bot);
-			_ = Instance.ResumePlayIssued.Remove(bot);
-			LogGenericDebug($"Timer resumed for bot {bot.BotName}");
+		ClearPauseStateOnResume(bot);
+
+		double pausedMinutes = Instance.TotalPausedDuration.TryGetValue(bot, out TimeSpan paused) ? paused.TotalMinutes : 0;
+		(List<uint> completed, Dictionary<uint, uint> remainingByGame) = ComputeRemaining(currentSet, startTimes, durations, pausedMinutes);
+
+		if (completed.Count == 0) {
+			await PersistRemainingAsync(bot, remainingByGame).ConfigureAwait(false);
+			return;
 		}
 
-		// Compute remaining per game
+		await HandleGameCompletionsAsync(bot, completed, remainingByGame).ConfigureAwait(false);
+	}
+
+	/// <summary>
+	/// Per ASF: when an account is in use elsewhere, ASF shows it as offline (IsConnectedAndLoggedOn = false)
+	/// and/or IsPlayingPossible = false. Never count down in those states.
+	/// CurrentGamesFarmingReadOnly is only set by ASF automatic farming, not by our Play().
+	/// While paused, empty farming alone is not enough — require a reclaim Play() (ResumePlayIssued).
+	/// </summary>
+	private static PlayState EvaluatePlayState(Bot bot, HashSet<uint> currentSet) {
+		ASFTimedPlay instance = Instance ?? throw new InvalidOperationException(nameof(Instance));
+		bool canPlay = bot.IsConnectedAndLoggedOn && bot.IsPlayingPossible;
+		var currentFarming = bot.CardsFarmer.CurrentGamesFarmingReadOnly;
+		bool allOurGamesInFarming = currentSet.All(g => currentFarming.Any(c => c.AppID == g));
+		bool farmingConflict = currentFarming.Count > 0 && !allOurGamesInFarming;
+		bool isPaused = instance.TimerPausedAt.ContainsKey(bot);
+		bool resumeIssued = instance.ResumePlayIssued.Contains(bot);
+		bool isPlayingOurSet = canPlay && !farmingConflict && (!isPaused || resumeIssued);
+		return new PlayState(canPlay, farmingConflict, isPaused, resumeIssued, isPlayingOurSet);
+	}
+
+	private static async Task HandleNotPlayingOurSetAsync(Bot bot, HashSet<uint> currentSet, PlayState playState) {
+		ASFTimedPlay instance = Instance ?? throw new InvalidOperationException(nameof(Instance));
+		var currentFarming = bot.CardsFarmer.CurrentGamesFarmingReadOnly;
+		LogGenericDebug(
+			$"TimerCallback {bot.BotName}: isPlayingOurSet=false. IsConnectedAndLoggedOn={bot.IsConnectedAndLoggedOn}, IsPlayingPossible={bot.IsPlayingPossible}, farmingConflict={playState.FarmingConflict}, resumeIssued={playState.ResumeIssued}, expected games=[{string.Join(",", currentSet)}], CurrentGamesFarmingReadOnly=[{string.Join(",", currentFarming.Select(c => c.AppID))}]");
+
+		if (instance.TimerPausedAt.ContainsKey(bot)) {
+			await ContinuePausedTickAsync(bot).ConfigureAwait(false);
+		} else {
+			await EnterPausedStateAsync(bot, currentSet).ConfigureAwait(false);
+		}
+
+		if (!playState.CanPlay) {
+			// Account offline or playing blocked (user on another machine) — wait quietly.
+			_ = instance.ResumePlayIssued.Remove(bot);
+			return;
+		}
+
+		if (playState.ResumeIssued) {
+			return;
+		}
+
+		// Account is free again (or ASF farming conflicted). Reclaim once; do not clear
+		// TimerPausedAt until the next tick observes canPlay without farming conflict.
+		(bool resumeSuccess, string resumeMsg) = await bot.Actions.Play(currentSet).ConfigureAwait(false);
+		LogGenericDebug($"TimerCallback {bot.BotName}: reclaim Play result: {resumeSuccess}. {resumeMsg}");
+		if (resumeSuccess) {
+			_ = instance.ResumePlayIssued.Add(bot);
+		}
+	}
+
+	private static async Task ContinuePausedTickAsync(Bot bot) {
+		ASFTimedPlay instance = Instance ?? throw new InvalidOperationException(nameof(Instance));
+		if (!instance.TimerPausedAt.TryGetValue(bot, out DateTime pausedAt)) {
+			return;
+		}
+
+		instance.TotalPausedDuration[bot] += DateTime.UtcNow - pausedAt;
+		instance.TimerPausedAt[bot] = DateTime.UtcNow;
+		// Do not call Play() every paused tick — that restarts Steam sessions and can flicker
+		// IsPlayingPossible, re-triggering first-pause +1 min compensation.
+		// Keep LastUpdate fresh while paused so a later wall-clock correction (process
+		// restart) does not treat offline/blocked time as played time.
+		await ConfigLock.WaitAsync().ConfigureAwait(false);
+		try {
+			if (Config?.TimedPlayGames.TryGetValue(bot.BotName, out TimedPlayEntry? pausedEntry) == true) {
+				pausedEntry.LastUpdate = DateTime.UtcNow;
+				await SaveConfig(lockAlreadyHeld: true).ConfigureAwait(false);
+			}
+		} finally {
+			_ = ConfigLock.Release();
+		}
+	}
+
+	private static async Task EnterPausedStateAsync(Bot bot, HashSet<uint> currentSet) {
+		ASFTimedPlay instance = Instance ?? throw new InvalidOperationException(nameof(Instance));
+		// First time pausing: we may have counted up to 1 minute while they were already on another machine. Add 1 min back to err on the side of caution.
+		instance.TimerPausedAt[bot] = DateTime.UtcNow;
+		_ = instance.ResumePlayIssued.Remove(bot);
+		LogGenericDebug($"Timer paused for bot {bot.BotName} at {DateTime.UtcNow}");
+
+		await ConfigLock.WaitAsync().ConfigureAwait(false);
+		try {
+			if (Config?.TimedPlayGames.TryGetValue(bot.BotName, out TimedPlayEntry? currentEntry) != true || currentEntry == null) {
+				return;
+			}
+
+			foreach (uint gameId in currentSet) {
+				if (currentEntry.GameMinutes.TryGetValue(gameId, out uint remaining)) {
+					currentEntry.GameMinutes[gameId] = remaining + 1;
+				}
+				// Keep in-memory duration in sync so wall-clock remaining is correct when we resume
+				if (instance.GameDurationMinutes.TryGetValue(bot, out Dictionary<uint, uint>? durs) && durs.TryGetValue(gameId, out uint dur)) {
+					durs[gameId] = dur + 1;
+				}
+			}
+			currentEntry.LastUpdate = DateTime.UtcNow;
+			await SaveConfig(lockAlreadyHeld: true).ConfigureAwait(false);
+			LogGenericDebug($"Added 1 minute to remaining for {bot.BotName} (pause compensation)");
+		} finally {
+			_ = ConfigLock.Release();
+		}
+	}
+
+	private static void ClearPauseStateOnResume(Bot bot) {
+		ASFTimedPlay instance = Instance ?? throw new InvalidOperationException(nameof(Instance));
+		if (!instance.TimerPausedAt.TryGetValue(bot, out DateTime resumedPausedAt)) {
+			return;
+		}
+
+		instance.TotalPausedDuration[bot] = instance.TotalPausedDuration.TryGetValue(bot, out TimeSpan soFar)
+			? soFar + (DateTime.UtcNow - resumedPausedAt)
+			: DateTime.UtcNow - resumedPausedAt;
+		_ = instance.TimerPausedAt.Remove(bot);
+		_ = instance.ResumePlayIssued.Remove(bot);
+		LogGenericDebug($"Timer resumed for bot {bot.BotName}");
+	}
+
+	private static (List<uint> Completed, Dictionary<uint, uint> RemainingByGame) ComputeRemaining(
+		HashSet<uint> currentSet,
+		Dictionary<uint, DateTime> startTimes,
+		Dictionary<uint, uint> durations,
+		double pausedMinutes
+	) {
 		List<uint> completed = [];
 		Dictionary<uint, uint> remainingByGame = [];
 
@@ -352,36 +416,42 @@ internal sealed class ASFTimedPlay
 			}
 			double elapsedMinutes = (DateTime.UtcNow - startTime).TotalMinutes;
 			double effectiveElapsed = Math.Max(0, elapsedMinutes - pausedMinutes);
-			uint remaining = (uint)Math.Max(0, (int)durationMinutes - (int)Math.Floor(effectiveElapsed));
+			uint remaining = (uint) Math.Max(0, (int) durationMinutes - (int) Math.Floor(effectiveElapsed));
 			remainingByGame[gameId] = remaining;
 			if (remaining == 0) {
 				completed.Add(gameId);
 			}
 		}
 
-		if (completed.Count == 0) {
-			// No games finished this tick; just persist remaining times
-			await ConfigLock.WaitAsync().ConfigureAwait(false);
-			try {
-				if (Config?.TimedPlayGames.TryGetValue(bot.BotName, out TimedPlayEntry? currentEntry) == true) {
-					foreach (KeyValuePair<uint, uint> kv in remainingByGame) {
-						currentEntry.GameMinutes[kv.Key] = kv.Value;
-					}
-					currentEntry.LastUpdate = DateTime.UtcNow;
-					await SaveConfig(lockAlreadyHeld: true).ConfigureAwait(false);
-					LogGenericDebug($"Updated remaining for {bot.BotName}: {string.Join(", ", remainingByGame.Select(k => $"{k.Key}={k.Value}m"))}");
-				}
-			} finally {
-				_ = ConfigLock.Release();
-			}
-			return;
-		}
+		return (completed, remainingByGame);
+	}
 
-		// One or more games finished: remove them, update play set, persist, then Play(newSet) or idle/done
+	private static async Task PersistRemainingAsync(Bot bot, Dictionary<uint, uint> remainingByGame) {
+		await ConfigLock.WaitAsync().ConfigureAwait(false);
+		try {
+			if (Config?.TimedPlayGames.TryGetValue(bot.BotName, out TimedPlayEntry? currentEntry) != true || currentEntry == null) {
+				return;
+			}
+
+			foreach (KeyValuePair<uint, uint> kv in remainingByGame) {
+				currentEntry.GameMinutes[kv.Key] = kv.Value;
+			}
+			currentEntry.LastUpdate = DateTime.UtcNow;
+			await SaveConfig(lockAlreadyHeld: true).ConfigureAwait(false);
+			LogGenericDebug($"Updated remaining for {bot.BotName}: {string.Join(", ", remainingByGame.Select(k => $"{k.Key}={k.Value}m"))}");
+		} finally {
+			_ = ConfigLock.Release();
+		}
+	}
+
+	private static async Task HandleGameCompletionsAsync(
+		Bot bot,
+		List<uint> completed,
+		Dictionary<uint, uint> remainingByGame
+	) {
 		await ConfigLock.WaitAsync().ConfigureAwait(false);
 		try {
 			if (Instance == null || Config?.TimedPlayGames.TryGetValue(bot.BotName, out TimedPlayEntry? currentEntry) != true || currentEntry == null) {
-				// Config was cleared (e.g. by HandleGameCompletion or stop) — ensure timer and state are cleaned up
 				await CleanupTimerAndState(bot).ConfigureAwait(false);
 				return;
 			}
@@ -403,7 +473,6 @@ internal sealed class ASFTimedPlay
 				LogGenericDebug($"Game {gameId} completed for {bot.BotName}");
 			}
 
-			// Update remaining for games still running
 			foreach (KeyValuePair<uint, uint> kv in remainingByGame) {
 				if (completed.Contains(kv.Key)) {
 					continue;
@@ -420,33 +489,35 @@ internal sealed class ASFTimedPlay
 			if (newSet.Count > 0) {
 				(bool success, string message) = await bot.Actions.Play(newSet).ConfigureAwait(false);
 				LogGenericDebug($"After completion, now playing {string.Join(",", newSet)}: {success}. {message}");
-			} else {
-				// Always dispose timer and clear state first so we never leave an active timer with no config
-				try {
-					if (instance.ActiveTimers.TryGetValue(bot, out Timer? oldTimer)) {
-						await oldTimer.DisposeAsync().ConfigureAwait(false);
-						_ = instance.ActiveTimers.Remove(bot);
-					}
-					_ = instance.GameStartTimes.Remove(bot);
-					_ = instance.GameDurationMinutes.Remove(bot);
-				} finally {
-					_ = instance.TotalPausedDuration.Remove(bot);
-					_ = instance.TimerPausedAt.Remove(bot);
-					_ = instance.ResumePlayIssued.Remove(bot);
-				}
-
-				// Sequential mode: if more games remain, schedule the next one
-				if (currentEntry.SequentialMode && currentEntry.GameMinutes.Count > 0) {
-					await ScheduleGamesImpl(bot, currentEntry).ConfigureAwait(false);
-					return;
-				}
-
-				// Same path as !tp stop: idle if configured, otherwise Actions.Resume() so ASF leaves paused
-				await ReturnToNormalOrIdleAsync(bot, currentEntry.IdleGameIds).ConfigureAwait(false);
+				return;
 			}
+
+			await FinishTimedPlaySessionAsync(bot, instance, currentEntry).ConfigureAwait(false);
 		} finally {
 			_ = ConfigLock.Release();
 		}
+	}
+
+	private static async Task FinishTimedPlaySessionAsync(Bot bot, ASFTimedPlay instance, TimedPlayEntry currentEntry) {
+		try {
+			if (instance.ActiveTimers.TryGetValue(bot, out Timer? oldTimer)) {
+				await oldTimer.DisposeAsync().ConfigureAwait(false);
+				_ = instance.ActiveTimers.Remove(bot);
+			}
+			_ = instance.GameStartTimes.Remove(bot);
+			_ = instance.GameDurationMinutes.Remove(bot);
+		} finally {
+			_ = instance.TotalPausedDuration.Remove(bot);
+			_ = instance.TimerPausedAt.Remove(bot);
+			_ = instance.ResumePlayIssued.Remove(bot);
+		}
+
+		if (currentEntry.SequentialMode && currentEntry.GameMinutes.Count > 0) {
+			await ScheduleGamesImpl(bot, currentEntry).ConfigureAwait(false);
+			return;
+		}
+
+		await ReturnToNormalOrIdleAsync(bot, currentEntry.IdleGameIds).ConfigureAwait(false);
 	}
 
 	/// <summary>
@@ -480,7 +551,7 @@ internal sealed class ASFTimedPlay
 		}
 
 		(bool resumeSuccess, string resumeMsg) = bot.Actions.Resume();
-		LogGenericInfo($"Timed play finished for {bot.BotName}: {resumeMsg}");
+		LogGenericInfo($"Timed play finished for {bot.BotName}: {resumeSuccess}. {resumeMsg}");
 	}
 
 	private static async Task CleanupTimerAndState(Bot bot) {
@@ -501,6 +572,10 @@ internal sealed class ASFTimedPlay
 		await ReturnToNormalOrIdleAsync(bot).ConfigureAwait(false);
 	}
 
+	/// <summary>
+	/// Cold-start only: subtract wall-clock minutes since <see cref="TimedPlayEntry.LastUpdate"/>.
+	/// Must not run across a live pause/disconnect — offline time is not playtime.
+	/// </summary>
 	internal static void ApplyWallClockCorrectionToEntry(TimedPlayEntry entry) {
 		if (entry.GameMinutes.Count == 0) {
 			return;
@@ -543,24 +618,25 @@ internal sealed class ASFTimedPlay
 		try {
 			LogGenericDebug($"Handling completion for game {gameId} on bot {bot.BotName}");
 
-			if (Config?.TimedPlayGames.TryGetValue(bot.BotName, out TimedPlayEntry? entry) == true) {
-				if (entry.GameMinutes.Remove(gameId)) {
-					LogGenericDebug($"Removed game {gameId} from remaining minutes");
+			TimedPlayConfig? config = Config;
+			if (config?.TimedPlayGames.TryGetValue(bot.BotName, out TimedPlayEntry? entry) == true
+			    && entry != null
+			    && entry.GameMinutes.Remove(gameId)) {
+				LogGenericDebug($"Removed game {gameId} from remaining minutes");
 
-					// Update LastUpdate time
-					entry.LastUpdate = DateTime.UtcNow;
+				// Update LastUpdate time
+				entry.LastUpdate = DateTime.UtcNow;
 
-					// Config only here — ReturnToNormalOrIdleAsync (timer completion / stop) owns Play/Resume
-					if (entry.GameMinutes.Count == 0 && entry.IdleGameIds.Count == 0) {
-						LogGenericDebug(
-							$"No remaining games and no idle games, removing from TimedPlayGames"
-						);
-						_ = Config.TimedPlayGames.Remove(bot.BotName);
-					}
-
-					// Always save config when we modify it
-					await SaveConfig(lockAlreadyHeld: true).ConfigureAwait(false);
+				// Config only here — ReturnToNormalOrIdleAsync (timer completion / stop) owns Play/Resume
+				if (entry.GameMinutes.Count == 0 && entry.IdleGameIds.Count == 0) {
+					LogGenericDebug(
+						$"No remaining games and no idle games, removing from TimedPlayGames"
+					);
+					_ = config.TimedPlayGames.Remove(bot.BotName);
 				}
+
+				// Always save config when we modify it
+				await SaveConfig(lockAlreadyHeld: true).ConfigureAwait(false);
 			}
 		} finally {
 			if (!lockAlreadyHeld) {
@@ -624,40 +700,7 @@ internal sealed class ASFTimedPlay
 			Config ??= new TimedPlayConfig { TimedPlayGames = [] };
 
 			await LoadConfig().ConfigureAwait(false);
-
-			// Every 2 min try to resume idling (reclaim after farming or use elsewhere). IdleModule skips Play when account is in use elsewhere (IsPlayingPossible).
-			IdleResumeTimer = new Timer(
-				_ => {
-					try {
-						if (Instance == null || Config?.TimedPlayGames == null) {
-							return;
-						}
-						foreach (KeyValuePair<string, TimedPlayEntry> kvp in Config.TimedPlayGames) {
-							if (kvp.Value.IdleGameIds.Count == 0 || kvp.Value.GameMinutes.Count > 0) {
-								continue;
-							}
-							Bot? targetBot = Bot.GetBot(kvp.Key);
-							if (targetBot == null || !targetBot.IsConnectedAndLoggedOn || !targetBot.IsPlayingPossible) {
-								continue;
-							}
-							// Timed-play timer owns the session until it finishes
-							if (Instance.ActiveTimers.ContainsKey(targetBot)) {
-								continue;
-							}
-							if (!BotIdleModules.TryGetValue(targetBot, out IdleModule? module)) {
-								module = new IdleModule(targetBot);
-								BotIdleModules[targetBot] = module;
-							}
-							module.SetIdleGames(kvp.Value.IdleGameIds);
-						}
-					} catch (Exception ex) {
-						LogGenericError($"Idle resume timer error: {ex}");
-					}
-				},
-				null,
-				TimeSpan.FromMinutes(IdleResumeIntervalMinutes),
-				TimeSpan.FromMinutes(IdleResumeIntervalMinutes)
-			);
+			StartIdleResumeTimer();
 
 			LogGenericDebug("Plugin initialization completed");
 		} catch (Exception ex) {
@@ -666,58 +709,147 @@ internal sealed class ASFTimedPlay
 		}
 	}
 
+	/// <summary>
+	/// Every 2 min try to resume idling (reclaim after farming or use elsewhere).
+	/// IdleModule skips Play when account is in use elsewhere (IsPlayingPossible).
+	/// </summary>
+	private void StartIdleResumeTimer() {
+		IdleResumeTimer = new Timer(
+			_ => OnIdleResumeTimerTick(),
+			null,
+			TimeSpan.FromMinutes(IdleResumeIntervalMinutes),
+			TimeSpan.FromMinutes(IdleResumeIntervalMinutes)
+		);
+	}
+
+	private static void OnIdleResumeTimerTick() {
+		try {
+			if (Instance == null || Config?.TimedPlayGames == null) {
+				return;
+			}
+
+			foreach (KeyValuePair<string, TimedPlayEntry> kvp in Config.TimedPlayGames) {
+				TryResumeIdleForEntry(kvp.Key, kvp.Value);
+			}
+		} catch (Exception ex) {
+			LogGenericError($"Idle resume timer error: {ex}");
+		}
+	}
+
+	private static void TryResumeIdleForEntry(string botName, TimedPlayEntry entry) {
+		if (entry.IdleGameIds.Count == 0 || entry.GameMinutes.Count > 0) {
+			return;
+		}
+
+		Bot? targetBot = Bot.GetBot(botName);
+		if (targetBot == null || !targetBot.IsConnectedAndLoggedOn || !targetBot.IsPlayingPossible) {
+			return;
+		}
+
+		// Timed-play timer owns the session until it finishes
+		if (Instance?.ActiveTimers.ContainsKey(targetBot) == true) {
+			return;
+		}
+
+		if (!BotIdleModules.TryGetValue(targetBot, out IdleModule? module)) {
+			module = new IdleModule(targetBot);
+			BotIdleModules[targetBot] = module;
+		}
+		module.SetIdleGames(entry.IdleGameIds);
+	}
+
 	public async Task OnBotLoggedOn(Bot bot, CancellationToken cancellationToken = default) {
 		try {
 			if (Config == null || !bot.IsConnectedAndLoggedOn) {
 				return;
 			}
 
-			// Restore timed play sessions for this bot
-			if (Config.TimedPlayGames.TryGetValue(bot.BotName, out TimedPlayEntry? entry)) {
-				LogGenericInfo(
-					$"Restoring session for {bot.BotName}: {entry.GameMinutes.Count} games, IdleGameIds: {string.Join(",", entry.IdleGameIds)}"
-				);
-
-				if (entry.GameMinutes.Count > 0) {
-					// Apply wall-clock correction so remaining time reflects elapsed time since last save (e.g. across restarts)
-					await ConfigLock.WaitAsync(cancellationToken).ConfigureAwait(false);
-					try {
-						ApplyWallClockCorrectionToEntry(entry);
-						await SaveConfig(lockAlreadyHeld: true).ConfigureAwait(false);
-					} finally {
-						_ = ConfigLock.Release();
-					}
-
-					// If all games were exhausted by the correction, may have nothing left to play
-					if (entry.GameMinutes.Count == 0) {
-						if (entry.IdleGameIds.Count > 0) {
-							LogGenericInfo($"Starting idle games {string.Join(",", entry.IdleGameIds)}");
-							if (!BotIdleModules.TryGetValue(bot, out IdleModule? module)) {
-								module = new IdleModule(bot);
-								BotIdleModules[bot] = module;
-							}
-							module.SetIdleGames(entry.IdleGameIds);
-						}
-						return;
-					}
-
-					LogGenericInfo(
-						$"Resuming games with remaining minutes: {string.Join(",", entry.GameMinutes.Keys)}"
-					);
-					await ScheduleGames(bot, entry).ConfigureAwait(false);
-				} else if (entry.IdleGameIds.Count > 0) {
-					// If no remaining minutes but there are idle games, start idling
-					LogGenericInfo($"Starting idle games {string.Join(",", entry.IdleGameIds)}");
-					if (!BotIdleModules.TryGetValue(bot, out IdleModule? module)) {
-						module = new IdleModule(bot);
-						BotIdleModules[bot] = module;
-					}
-					module.SetIdleGames(entry.IdleGameIds);
-				}
+			if (!Config.TimedPlayGames.TryGetValue(bot.BotName, out TimedPlayEntry? entry)) {
+				return;
 			}
+
+			await RestoreSessionOnLoggedOnAsync(bot, entry, cancellationToken).ConfigureAwait(false);
 		} catch (Exception ex) {
 			LogGenericError($"Error in OnBotLoggedOn for {bot.BotName}: {ex}");
 		}
+	}
+
+	private static async Task RestoreSessionOnLoggedOnAsync(Bot bot, TimedPlayEntry entry, CancellationToken cancellationToken) {
+		LogGenericInfo(
+			$"Restoring session for {bot.BotName}: {entry.GameMinutes.Count} games, IdleGameIds: {string.Join(",", entry.IdleGameIds)}"
+		);
+
+		if (entry.GameMinutes.Count > 0) {
+			await RestoreTimedPlayOnLoggedOnAsync(bot, entry, cancellationToken).ConfigureAwait(false);
+			return;
+		}
+
+		if (entry.IdleGameIds.Count > 0) {
+			StartIdleGames(bot, entry.IdleGameIds);
+		}
+	}
+
+	private static async Task RestoreTimedPlayOnLoggedOnAsync(Bot bot, TimedPlayEntry entry, CancellationToken cancellationToken) {
+		// Live timer/pause state means the process stayed up across disconnect (e.g. Steam Deck).
+		// Pause tracking already preserved remaining minutes — do NOT apply wall-clock
+		// correction (that would charge offline time as played) or reschedule (that would
+		// reset start/pause accounting). TimerCallback will reclaim Play when possible.
+		if (await ApplyLoggedOnTimeCorrectionAsync(bot, entry, cancellationToken).ConfigureAwait(false)) {
+			return;
+		}
+
+		// If all games were exhausted by the correction, may have nothing left to play
+		if (entry.GameMinutes.Count == 0) {
+			if (entry.IdleGameIds.Count > 0) {
+				StartIdleGames(bot, entry.IdleGameIds);
+			}
+			return;
+		}
+
+		LogGenericInfo(
+			$"Resuming games with remaining minutes: {string.Join(",", entry.GameMinutes.Keys)}"
+		);
+		await ScheduleGames(bot, entry).ConfigureAwait(false);
+	}
+
+	/// <returns>True when a live in-memory session still owns timing (caller should not reschedule).</returns>
+	private static async Task<bool> ApplyLoggedOnTimeCorrectionAsync(Bot bot, TimedPlayEntry entry, CancellationToken cancellationToken) {
+		bool hasLiveSession = HasLiveTimedPlaySession(bot);
+
+		await ConfigLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+		try {
+			if (hasLiveSession) {
+				entry.LastUpdate = DateTime.UtcNow;
+				await SaveConfig(lockAlreadyHeld: true).ConfigureAwait(false);
+				LogGenericInfo(
+					$"Live timed-play session for {bot.BotName} survived disconnect; skipping wall-clock correction ({string.Join(",", entry.GameMinutes.Select(kv => $"{kv.Key}:{kv.Value}m"))})"
+				);
+				return true;
+			}
+
+			// Cold start / process restart: subtract wall-clock since last save
+			ApplyWallClockCorrectionToEntry(entry);
+			await SaveConfig(lockAlreadyHeld: true).ConfigureAwait(false);
+			return false;
+		} finally {
+			_ = ConfigLock.Release();
+		}
+	}
+
+	private static bool HasLiveTimedPlaySession(Bot bot) =>
+		Instance != null && (
+			Instance.ActiveTimers.ContainsKey(bot)
+			|| Instance.GameStartTimes.ContainsKey(bot)
+			|| Instance.TimerPausedAt.ContainsKey(bot)
+		);
+
+	private static void StartIdleGames(Bot bot, IReadOnlyCollection<uint> idleGameIds) {
+		LogGenericInfo($"Starting idle games {string.Join(",", idleGameIds)}");
+		if (!BotIdleModules.TryGetValue(bot, out IdleModule? module)) {
+			module = new IdleModule(bot);
+			BotIdleModules[bot] = module;
+		}
+		module.SetIdleGames(idleGameIds);
 	}
 
 	public Task OnBotDestroy(Bot bot, CancellationToken cancellationToken = default) {
@@ -803,4 +935,5 @@ internal sealed class ASFTimedPlay
 		return Task.CompletedTask;
 	}
 }
+#pragma warning restore S101
 #pragma warning restore CA1812 // ASF uses this class during runtime

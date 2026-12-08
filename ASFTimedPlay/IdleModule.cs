@@ -9,8 +9,8 @@ namespace ASFTimedPlay;
 
 internal sealed class IdleModule : IDisposable {
 	private readonly Bot Bot;
-	public string Name => nameof(IdleModule);
-	public Version Version =>
+	public static string Name => nameof(IdleModule);
+	public static Version Version =>
 			typeof(ASFTimedPlay).Assembly.GetName().Version
 			?? throw new InvalidOperationException(nameof(Version));
 	private HashSet<uint> IdleGameIds = [];
