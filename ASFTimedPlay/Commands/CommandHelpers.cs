@@ -48,11 +48,12 @@ internal static class CommandHelpers {
 	}
 
 	private static async Task<bool> ClearTimedPlayIfRequestedAsync(Bot bot, TimedPlayEntry entry, bool stopTimedPlayGames) {
-		if (!stopTimedPlayGames || entry.GameMinutes.Count == 0) {
+		if (!stopTimedPlayGames || (entry.GameMinutes.Count == 0 && entry.StartAtUtc == null)) {
 			return false;
 		}
 
 		entry.GameMinutes.Clear();
+		entry.StartAtUtc = null;
 		await ClearTimedPlayTimerStateAsync(bot).ConfigureAwait(false);
 		return true;
 	}
@@ -120,6 +121,15 @@ internal static class CommandHelpers {
 
 	private static void AppendTimedPlayStatus(Bot bot, TimedPlayEntry entry, List<string> statusParts) {
 		if (entry.GameMinutes.Count == 0) {
+			return;
+		}
+
+		if (entry.IsWaitingToStart && entry.StartAtUtc is DateTime startAt) {
+			int startsInMinutes = Math.Max(0, (int) Math.Ceiling((startAt - DateTime.UtcNow).TotalMinutes));
+			string games = string.Join(", ", entry.GameMinutes.Select(kvp => $"{kvp.Key} ({kvp.Value} min)"));
+			statusParts.Add($"Scheduled: {games}");
+			statusParts.Add($"Starts in {startsInMinutes} min");
+			statusParts.Add(entry.SequentialMode ? "Mode: sequential" : "Mode: concurrent");
 			return;
 		}
 

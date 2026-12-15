@@ -167,15 +167,25 @@ internal sealed class ASFTimedPlay
 		try {
 			LogGenericDebug($"ScheduleGamesImpl started for bot {bot.BotName} (IsConnectedAndLoggedOn={bot.IsConnectedAndLoggedOn})");
 
-			// Stop any currently running games (only affects this bot)
-			(bool stopSuccess, string stopMessage) = await bot.Actions.Play([]).ConfigureAwait(false);
-			LogGenericDebug($"ScheduleGames {bot.BotName}: Stop result: {stopSuccess}. {stopMessage}");
-
-			// Dispose any existing timer for this bot
+			// Dispose any existing timer for this bot (play timer or delay-start wait)
 			if (Instance != null && Instance.ActiveTimers.TryGetValue(bot, out Timer? existingTimer)) {
 				await existingTimer.DisposeAsync().ConfigureAwait(false);
 				_ = Instance.ActiveTimers.Remove(bot);
 			}
+
+			if (entry.IsWaitingToStart) {
+				await ArmDelayStartTimerAsync(bot, entry).ConfigureAwait(false);
+				return;
+			}
+
+			// Past-due or cleared StartAtUtc — ensure it is cleared before play starts
+			if (entry.StartAtUtc != null) {
+				entry.StartAtUtc = null;
+			}
+
+			// Stop any currently running games (only affects this bot)
+			(bool stopSuccess, string stopMessage) = await bot.Actions.Play([]).ConfigureAwait(false);
+			LogGenericDebug($"ScheduleGames {bot.BotName}: Stop result: {stopSuccess}. {stopMessage}");
 
 			// Build set of games to play (concurrent up to 32, or single game when SequentialMode)
 			int take = entry.SequentialMode ? 1 : MaxConcurrentGames;
@@ -244,6 +254,72 @@ internal sealed class ASFTimedPlay
 		} catch (Exception ex) {
 			LogGenericError($"Error in ScheduleGamesImpl: {ex}");
 			throw;
+		}
+	}
+
+	/// <summary>
+	/// Registers a one-shot wait on <see cref="ActiveTimers"/> so <c>!timedplay stop</c> cancels it.
+	/// Does not call <c>Play()</c> or start the play clock.
+	/// </summary>
+	private static async Task ArmDelayStartTimerAsync(Bot bot, TimedPlayEntry entry) {
+		if (entry.StartAtUtc is not DateTime startAt) {
+			return;
+		}
+
+		TimeSpan wait = startAt - DateTime.UtcNow;
+		if (wait <= TimeSpan.Zero) {
+			entry.StartAtUtc = null;
+			entry.LastUpdate = DateTime.UtcNow;
+			await ScheduleGamesImpl(bot, entry).ConfigureAwait(false);
+			return;
+		}
+
+		LogGenericInfo(
+			$"Delaying start for {bot.BotName} until {startAt:u} ({wait.TotalMinutes:F1} min remaining); play time not counting yet"
+		);
+
+		Timer? delayTimer = null;
+		try {
+			delayTimer = new Timer(
+				async _ => await OnDelayStartElapsedAsync(bot).ConfigureAwait(false),
+				null,
+				wait,
+				Timeout.InfiniteTimeSpan
+			);
+			if (Instance != null) {
+				Instance.ActiveTimers[bot] = delayTimer;
+				delayTimer = null;
+			}
+		} finally {
+			if (delayTimer != null) {
+				await delayTimer.DisposeAsync().ConfigureAwait(false);
+			}
+		}
+	}
+
+	private static async Task OnDelayStartElapsedAsync(Bot bot) {
+		try {
+			if (Config?.TimedPlayGames.TryGetValue(bot.BotName, out TimedPlayEntry? entry) != true || entry == null) {
+				return;
+			}
+
+			await ConfigLock.WaitAsync().ConfigureAwait(false);
+			try {
+				if (!Config.TimedPlayGames.TryGetValue(bot.BotName, out entry) || entry == null) {
+					return;
+				}
+
+				entry.StartAtUtc = null;
+				entry.LastUpdate = DateTime.UtcNow;
+				await SaveConfig(lockAlreadyHeld: true).ConfigureAwait(false);
+			} finally {
+				_ = ConfigLock.Release();
+			}
+
+			LogGenericInfo($"Delay elapsed for {bot.BotName}; starting timed play");
+			await ScheduleGamesImpl(bot, entry).ConfigureAwait(false);
+		} catch (Exception ex) {
+			LogGenericError($"Error after delay start for {bot.BotName}: {ex}");
 		}
 	}
 
@@ -575,8 +651,18 @@ internal sealed class ASFTimedPlay
 	/// <summary>
 	/// Cold-start only: subtract wall-clock minutes since <see cref="TimedPlayEntry.LastUpdate"/>.
 	/// Must not run across a live pause/disconnect — offline time is not playtime.
+	/// Skips entries still waiting on a delayed start so the wait is not charged as play time.
 	/// </summary>
 	internal static void ApplyWallClockCorrectionToEntry(TimedPlayEntry entry) {
+		if (entry.IsWaitingToStart) {
+			return;
+		}
+
+		if (entry.StartAtUtc != null) {
+			// Start time is past; treat as a normal session from LastUpdate (set to StartAtUtc when scheduled)
+			entry.StartAtUtc = null;
+		}
+
 		if (entry.GameMinutes.Count == 0) {
 			return;
 		}
@@ -819,15 +905,20 @@ internal sealed class ASFTimedPlay
 		await ConfigLock.WaitAsync(cancellationToken).ConfigureAwait(false);
 		try {
 			if (hasLiveSession) {
-				entry.LastUpdate = DateTime.UtcNow;
-				await SaveConfig(lockAlreadyHeld: true).ConfigureAwait(false);
+				// Do not move LastUpdate while still waiting on a delayed start (it equals StartAtUtc)
+				if (!entry.IsWaitingToStart) {
+					entry.LastUpdate = DateTime.UtcNow;
+					await SaveConfig(lockAlreadyHeld: true).ConfigureAwait(false);
+				}
 				LogGenericInfo(
-					$"Live timed-play session for {bot.BotName} survived disconnect; skipping wall-clock correction ({string.Join(",", entry.GameMinutes.Select(kv => $"{kv.Key}:{kv.Value}m"))})"
+					entry.IsWaitingToStart
+						? $"Live delayed-start wait for {bot.BotName} survived disconnect; keeping StartAtUtc={entry.StartAtUtc:u}"
+						: $"Live timed-play session for {bot.BotName} survived disconnect; skipping wall-clock correction ({string.Join(",", entry.GameMinutes.Select(kv => $"{kv.Key}:{kv.Value}m"))})"
 				);
 				return true;
 			}
 
-			// Cold start / process restart: subtract wall-clock since last save
+			// Cold start / process restart: subtract wall-clock since last save (skipped while delaying)
 			ApplyWallClockCorrectionToEntry(entry);
 			await SaveConfig(lockAlreadyHeld: true).ConfigureAwait(false);
 			return false;

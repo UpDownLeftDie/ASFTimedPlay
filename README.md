@@ -16,11 +16,12 @@ A plugin for ArchiSteamFarm that allows you to play games for a specific amount 
 ### Basic Usage
 
 ```
-!timedplay [Bots] <AppID1,AppID2,...> <Duration1,Duration2,...> [sequential|seq]
+!timedplay [Bots] <AppID1,AppID2,...> <Duration1,Duration2,...> [delay <Duration>] [sequential|seq]
 ```
 
 - **Bots**: Omit for current bot; use a bot name, comma-separated names, or **ASF** to target all bots (same as built-in ASF commands).
 - **Durations**: plain minutes (`MM`), `HH:MM`, `DD:HH:MM`, or unit form (`10h45m`, `1d 2h`). Use `*` as a duration to mark the rest as idle-after games (e.g. `30,*` = first game timed, then idle the others).
+- **Delay start**: Add `delay <Duration>` to wait before play begins. The wait does not count as play time. `delay` and `sequential`/`seq` may appear in either order after the game and duration arguments.
 - **Sequential mode**: Add `sequential` or `seq` at the end to play one game at a time instead of all at once. Useful if you prefer the older behavior or need to avoid concurrent play.
 
 ### Examples
@@ -40,6 +41,8 @@ A plugin for ArchiSteamFarm that allows you to play games for a specific amount 
 !timedplay 440,570 2h,45,*          # 440 for 2h, 570 for 45 min, then idle both
 !timedplay 440,570 30,45 sequential   # Play TF2 for 30 min, then Dota 2 for 45 min (one at a time)
 !timedplay 440,100 8:30,70 seq        # Same as sequential
+!timedplay 440 2h delay 30m           # Wait 30 min, then play TF2 for 2 hours
+!timedplay 440,570 30,45 delay 1h sequential  # Wait 1h, then play one at a time
 ```
 
 ### Idle command (`!idle`)

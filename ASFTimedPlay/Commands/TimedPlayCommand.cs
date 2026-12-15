@@ -42,15 +42,16 @@ public static class TimedPlayCommand {
 	}
 
 	private static string UsageText() =>
-		"Usage: !timedplay [Bots] <AppID1,AppID2,...> <Duration1,Duration2,...>\n" +
+		"Usage: !timedplay [Bots] <AppID1,AppID2,...> <Duration1,Duration2,...> [delay <Duration>] [sequential|seq]\n" +
 		"[Bots]: bot name, comma-separated names, or ASF for all bots\n" +
 		"Durations: MM (minutes), HH:MM, DD:HH:MM, or 10h45m / 1d 2h\n" +
 		"Examples:\n" +
 		"  !timedplay 440 2000 → 440 for 2000 min (or use 33:20 or 1:9:20)\n" +
 		"  !timedplay 440,100 8:30,70 → 440 for 8h30m, 100 for 70 min\n" +
 		"  !timedplay 440,570 2h,45,* → Play 440/570 for time, then idle both\n" +
+		"  !timedplay 440 2h delay 30m → Wait 30m, then play 440 for 2h\n" +
 		"Use: \"!timedplay stop [Bots]\" / \"!timedplay status [Bots]\" / \"!timedplay debug\"\n" +
-		"Add \"sequential\" or \"seq\" at the end to play one game at a time. Max 32 games.\n" +
+		"Add \"delay <Duration>\" to wait before starting. Add \"sequential\" or \"seq\" to play one game at a time. Max 32 games.\n" +
 		"Aliases: !tp";
 
 	private static async Task<string?> TryHandleLeadingSubcommandAsync(Bot bot, string[] parameters) {
@@ -135,7 +136,11 @@ public static class TimedPlayCommand {
 		LogGenericDebug($"TimedPlay: Command received by bot {bot.BotName}, target bots ({bots.Count}): [{string.Join(", ", bots.Select(static b => b.BotName))}]");
 		LogGenericDebug($"Processing parameters: {string.Join(" ", parameters)}");
 
-		(bool sequentialMode, string[] remaining) = ParseSequentialFlag(parameters);
+		(bool sequentialMode, uint? delayMinutes, string[] remaining, string? optionsError) = ParseTrailingOptions(parameters);
+		if (optionsError != null) {
+			return bot.Commands.FormatBotResponse(optionsError);
+		}
+
 		if (remaining.Length < 2) {
 			return bot.Commands.FormatBotResponse("Please provide both game IDs and minutes!");
 		}
@@ -151,12 +156,12 @@ public static class TimedPlayCommand {
 			return bot.Commands.FormatBotResponse(minutesError ?? "Failed to parse durations.");
 		}
 
-		string? scheduleError = await ScheduleTimedPlayForBotsAsync(bots, gameIds, minutes, idleGames, sequentialMode).ConfigureAwait(false);
+		string? scheduleError = await ScheduleTimedPlayForBotsAsync(bots, gameIds, minutes, idleGames, sequentialMode, delayMinutes).ConfigureAwait(false);
 		if (scheduleError != null) {
 			return bot.Commands.FormatBotResponse(scheduleError);
 		}
 
-		string responseMessage = FormatSuccessMessage(gameIds, minutes, idleGames, sequentialMode);
+		string responseMessage = FormatSuccessMessage(gameIds, minutes, idleGames, sequentialMode, delayMinutes);
 		LogGenericDebug($"Sending response: {responseMessage}");
 
 		// Match ASF built-in commands: one line per target bot with that bot's name in angle brackets
@@ -166,17 +171,46 @@ public static class TimedPlayCommand {
 		);
 	}
 
-	private static (bool SequentialMode, string[] Remaining) ParseSequentialFlag(string[] parameters) {
-		if (parameters.Length < 3) {
-			return (false, parameters);
+	/// <summary>
+	/// Strips trailing <c>delay &lt;Duration&gt;</c> and <c>sequential</c>/<c>seq</c> in either order.
+	/// </summary>
+	internal static (bool SequentialMode, uint? DelayMinutes, string[] Remaining, string? Error) ParseTrailingOptions(string[] parameters) {
+		List<string> list = [.. parameters];
+		bool sequentialMode = false;
+		uint? delayMinutes = null;
+
+		while (list.Count > 0) {
+			string last = list[^1];
+			if (last.Equals("sequential", StringComparison.OrdinalIgnoreCase) || last.Equals("seq", StringComparison.OrdinalIgnoreCase)) {
+				sequentialMode = true;
+				list.RemoveAt(list.Count - 1);
+				continue;
+			}
+
+			if (last.Equals("delay", StringComparison.OrdinalIgnoreCase)) {
+				return (false, null, parameters, "delay requires a duration (e.g. delay 30m)");
+			}
+
+			if (list.Count >= 2 && list[^2].Equals("delay", StringComparison.OrdinalIgnoreCase)) {
+				if (delayMinutes != null) {
+					return (false, null, parameters, "delay specified more than once");
+				}
+
+				string delayStr = last;
+				if (!DurationParser.TryParse(delayStr, out uint mins) || mins == 0) {
+					return (false, null, parameters, $"Invalid delay duration: {delayStr} (use MM, HH:MM, DD:HH:MM, or 10h45m)");
+				}
+
+				delayMinutes = mins;
+				list.RemoveAt(list.Count - 1);
+				list.RemoveAt(list.Count - 1);
+				continue;
+			}
+
+			break;
 		}
 
-		string last = parameters[^1];
-		if (last.Equals("sequential", StringComparison.OrdinalIgnoreCase) || last.Equals("seq", StringComparison.OrdinalIgnoreCase)) {
-			return (true, [.. parameters.Take(parameters.Length - 1)]);
-		}
-
-		return (false, parameters);
+		return (sequentialMode, delayMinutes, [.. list], null);
 	}
 
 	private static (List<uint>? GameIds, List<uint>? IdleGames, string[]? TimedMinuteStrings, string? Error) ParseGamesAndIdleMarkers(string gamesArg, string minutesArg) {
@@ -263,7 +297,8 @@ public static class TimedPlayCommand {
 		List<uint> gameIds,
 		List<uint> minutes,
 		List<uint> idleGames,
-		bool sequentialMode
+		bool sequentialMode,
+		uint? delayMinutes
 	) {
 		int botIndex = 0;
 		foreach (Bot targetBot in bots) {
@@ -279,14 +314,19 @@ public static class TimedPlayCommand {
 				return "Internal error: Config is null";
 			}
 
+			DateTime now = DateTime.UtcNow;
+			DateTime? startAtUtc = delayMinutes is uint d ? now.AddMinutes(d) : null;
+
 			TimedPlayEntry entry = new() {
 				GameMinutes = gameIds.ToDictionary(
 					gameId => gameId,
 					gameId => minutes[gameIds.IndexOf(gameId)]
 				),
 				IdleGameIds = [.. idleGames],
-				LastUpdate = DateTime.UtcNow,
-				SequentialMode = sequentialMode
+				// When delaying, LastUpdate matches StartAtUtc so a later restart only charges time after the scheduled start
+				LastUpdate = startAtUtc ?? now,
+				SequentialMode = sequentialMode,
+				StartAtUtc = startAtUtc
 			};
 
 			bool lockTaken = false;
@@ -307,7 +347,7 @@ public static class TimedPlayCommand {
 		return null;
 	}
 
-	private static string FormatSuccessMessage(List<uint> gameIds, List<uint> minutes, List<uint> idleGames, bool sequentialMode) {
+	private static string FormatSuccessMessage(List<uint> gameIds, List<uint> minutes, List<uint> idleGames, bool sequentialMode, uint? delayMinutes) {
 		string gamesInfo = string.Join(", ", gameIds.Select((id, index) => $"{id} for {minutes[index]} minutes"));
 		if (idleGames.Count > 0) {
 			gamesInfo += $", {string.Join(",", idleGames)} will be idled after completion";
@@ -315,6 +355,11 @@ public static class TimedPlayCommand {
 		if (sequentialMode) {
 			gamesInfo += " (sequential)";
 		}
+
+		if (delayMinutes is uint delay) {
+			return $"Scheduled: {gamesInfo}, starts in {delay} minutes";
+		}
+
 		return $"Now playing: {gamesInfo}";
 	}
 }
